@@ -20,6 +20,7 @@ jobs:
   plan:
     # Any runner can read the declaration; this choice does not make an OS primary.
     runs-on: ubuntu-latest
+    timeout-minutes: 1
     outputs:
       include: ${{ steps.plan.outputs.include }}
       check: ${{ steps.plan.outputs.check }}
@@ -132,6 +133,7 @@ jobs:
     if: needs.plan.outputs.include != '[]'
     name: platform (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -182,7 +184,7 @@ jobs:
           workspaces: ${{ steps.workspaces.outputs.list }}
           shared-key: platform-${{ matrix.os }}
           cache-on-failure: true
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-nextest
       - run: '"$EACH_WORKSPACE" cargo clippy --workspace --all-targets --locked -- -D warnings'

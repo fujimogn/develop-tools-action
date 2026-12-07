@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-07
+
+### Changed
+
+- Limit platform planning to one minute and each platform job to 45 minutes.
+- Update `taiki-e/install-action` to 2.90.12 in the platform-check workflow.
+
+### Fixed
+
+- Stop the resolver when its temporary directory path is empty instead of expanding the cleanup to `/*`, matching the CLI resolver.
+
 ## [0.3.7] - 2026-11-12
 
 ### Changed

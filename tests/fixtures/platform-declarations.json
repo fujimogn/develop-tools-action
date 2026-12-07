@@ -766,8 +766,8 @@
   "bunCases": [
     {
       "name": "mise only",
-      "mise": "[tools]\nbun = \"1.4.4\"\n",
-      "version": "1.4.4"
+      "mise": "[tools]\nbun = \"1.4.5\"\n",
+      "version": "1.4.5"
     },
     {
       "name": "tool-versions only",
