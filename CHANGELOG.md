@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-12
+
+### Added
+
+- Allow repositories to opt into generic CPU Cargo checks with `platformCheck.cpu: "generic"`.
+
+### Fixed
+
+- Reclaim Cargo build artifacts between workspaces on Linux and log free disk space around cleanup.
+
 ## [0.3.8] - 2026-12-07
 
 ### Changed

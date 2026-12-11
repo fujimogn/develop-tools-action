@@ -9,6 +9,9 @@ cleanup() {
   rm -f "$fixture/workspaces.sh" "$fixture/step-output" "$fixture/step-env" "$fixture/each-workspace"
   rm -f "$fixture/old-python/python3"
   rmdir "$fixture/old-python" 2>/dev/null || true
+  rm -f "$fixture/bin/cargo" "$fixture/checks.sh" "$fixture/platform-cargo-checks" \
+    "$fixture/checks.log" "$fixture/cargo-calls" "$fixture/previous-target" "$fixture/pin-runs"
+  rmdir "$fixture/bin" 2>/dev/null || true
   rm -f "$fixture/visited" "$fixture/bun.sh" "$fixture/bun-output" "$fixture/bun.log"
   rm -f "$fixture/workspace/.config/develop-tools.json" "$fixture/workspace/.develop-tools.json"
   rmdir "$fixture/workspace/.config" 2>/dev/null || true
@@ -159,15 +162,12 @@ if grep -Fq 'github.workflow' "$workflow"; then
   exit 1
 fi
 echo 'PASS: job name, fail-fast, shell and concurrency contract'
-# Every Cargo step runs in each declared workspace, and the ignored tests run only when declared.
+# No Cargo step may select only one of the declared workspaces.
 if grep -Eq 'working-directory: \$\{\{ env\.CARGO_WORKSPACE \}\}' "$workflow"; then
   echo 'FAIL: a Cargo step runs in one workspace only' >&2
   exit 1
 fi
-grep -Fqx '        if: fromJSON(needs.plan.outputs.check).runIgnored != null' "$workflow"
-# shellcheck disable=SC2016 # the shell variable is matched literally
-grep -Fq -- '--run-ignored only --no-tests=pass -E "$RUN_IGNORED"' "$workflow"
-echo 'PASS: workspace list and ignored-test contract'
+echo 'PASS: Cargo steps do not select a single workspace'
 
 # Run the Cargo workspaces step itself: the list must survive the multiline file format and the
 # helper must run a command in every workspace in order, stopping at the first failure.
@@ -215,6 +215,207 @@ mkdir -p -- "$fixture/workspace/-n" "$fixture/workspace/-"
   bash -c 'basename -- "$PWD" >> "$0"' "$fixture/visited") || true
 [[ $(cat "$fixture/visited") == $'-n\n-' ]] || { echo 'FAIL: helper did not enter a workspace starting with -' >&2; exit 1; }
 echo 'PASS: workspace list step and each-workspace helper'
+
+# Run the reusable workflow's Cargo checks with two workspaces. The Cargo shim models
+# a runner that can hold only one workspace's build output at a time.
+awk '
+  /^      - name: Cargo checks$/ { step = 1; next }
+  step && /^        run: \|$/ { reading = 1; next }
+  reading && (/^          / || /^$/) { sub(/^          /, ""); print; next }
+  reading { exit }
+' "$workflow" > "$fixture/checks.sh"
+mkdir "$fixture/bin"
+cat > "$fixture/bin/cargo" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s %s\n' "${PWD##*/}" "$*" >> "$TEST_FIXTURE/cargo-calls"
+if [[ ${CARGO_TARGET_DIR:-} == caller-target ]]; then
+  [[ ${CARGO_BUILD_BUILD_DIR:-} == caller-build && $1 != clean ]]
+  [[ $* != *--run-ignored* ]]
+  exit 0
+fi
+[[ $CARGO_BUILD_BUILD_DIR == "$CARGO_TARGET_DIR" ]]
+case "$1" in
+  clippy)
+    if [[ -f "$TEST_FIXTURE/previous-target" ]]; then
+      [[ ! -e $(cat "$TEST_FIXTURE/previous-target") ]] || exit 24
+    fi
+    printf '%s\n' "$CARGO_TARGET_DIR" > "$TEST_FIXTURE/previous-target"
+    mkdir -p "$CARGO_TARGET_DIR/debug"
+    cat > "$CARGO_TARGET_DIR/debug/pin-fixture" <<'PIN'
+#!/usr/bin/env bash
+printf '%s\n' "${PWD##*/}" >> "$TEST_FIXTURE/pin-runs"
+PIN
+    chmod +x "$CARGO_TARGET_DIR/debug/pin-fixture"
+    ;;
+  clean)
+    [[ $2 == --target-dir && $3 == "$CARGO_TARGET_DIR" ]]
+    rm "$CARGO_TARGET_DIR/debug/pin-fixture"
+    rmdir "$CARGO_TARGET_DIR/debug" "$CARGO_TARGET_DIR"
+    ;;
+  *)
+    [[ -x "$CARGO_TARGET_DIR/debug/pin-fixture" ]]
+    if [[ ${FAIL_CHECK:-} == "$1" ]]; then exit 42; fi
+    if [[ $1 == nextest && $* != *--run-ignored* ]]; then
+      # The migration pins resolve their binary from the workspace's default target.
+      if [[ ! -x ./target/debug/pin-fixture ]]; then
+        echo 'FAIL: pin binary missing from the workspace target' >&2
+        exit 43
+      fi
+      ./target/debug/pin-fixture
+    fi
+    ;;
+esac
+MOCK
+chmod +x "$fixture/bin/cargo"
+run_cargo_checks() (
+  cd "$fixture/workspace"
+  : > "$fixture/step-env"
+  : > "$fixture/step-output"
+  CHECK=$(jq -nc --arg workspaces "$1" '{cargoWorkspaces: ($workspaces | split("\n"))}')
+  RUNNER_TEMP="$fixture" CHECK="$CHECK" GITHUB_OUTPUT="$fixture/step-output" \
+    GITHUB_ENV="$fixture/step-env" bash -e "$fixture/workspaces.sh"
+  CARGO_WORKSPACES=$(multiline CARGO_WORKSPACES "$fixture/step-env")
+  EACH_WORKSPACE=$(sed -n 's/^EACH_WORKSPACE=//p' "$fixture/step-env")
+  RECLAIM_TARGETS=$(sed -n 's/^reclaim-targets=//p' "$fixture/step-output")
+  RUNNER_TEMP="$fixture" GITHUB_WORKSPACE="$fixture/workspace" \
+    CARGO_WORKSPACES="$CARGO_WORKSPACES" EACH_WORKSPACE="$EACH_WORKSPACE" \
+    RECLAIM_TARGETS="$RECLAIM_TARGETS" TEST_FIXTURE="$fixture" \
+    PATH="$fixture/bin:$PATH" bash -e "$fixture/checks.sh"
+)
+if [[ ! -s "$fixture/checks.sh" ]] || ! RUNNER_OS=Linux RUN_IGNORED='kind(lib) | kind(bin)' run_cargo_checks $'tools\npackages/cli' > "$fixture/checks.log" 2>&1; then
+  if [[ -f "$fixture/checks.log" ]]; then cat "$fixture/checks.log" >&2; fi
+  echo 'FAIL: Linux platform check did not reclaim build output between workspaces' >&2
+  exit 1
+fi
+expected_cargo_calls() {
+  local workspace
+  for workspace in "$@"; do
+    printf '%s %s\n' "$workspace" 'clippy --workspace --all-targets --locked -- -D warnings' \
+      "$workspace" 'build --release --workspace --bins --locked' \
+      "$workspace" 'nextest run --workspace --locked --no-fail-fast' \
+      "$workspace" 'nextest run --workspace --locked --no-fail-fast --run-ignored only --no-tests=pass -E kind(lib) | kind(bin)' \
+      "$workspace" 'test --doc --workspace --locked'
+    printf '%s clean --target-dir <workspace>/target\n' "$workspace"
+  done
+}
+actual=$(sed -E 's| clean --target-dir .*/target$| clean --target-dir <workspace>/target|' "$fixture/cargo-calls")
+[[ $actual == "$(expected_cargo_calls tools cli)" ]]
+[[ ! -e $(cat "$fixture/previous-target") ]]
+[[ $(cat "$fixture/pin-runs") == $'tools\ncli' ]]
+echo 'PASS: both workspaces run their pin binary from the default target'
+[[ $(grep -Fc 'Disk space before cleanup:' "$fixture/checks.log") == 2 ]]
+[[ $(grep -Fc 'Disk space after workspace:' "$fixture/checks.log") == 2 ]]
+echo 'PASS: Linux platform check reclaims build output between workspaces'
+: > "$fixture/cargo-calls"
+failed_status=0
+RUNNER_OS=Linux FAIL_CHECK=nextest run_cargo_checks $'tools\npackages/cli' > "$fixture/checks.log" 2>&1 ||
+  failed_status=$?
+[[ $failed_status == 42 ]]
+[[ $(cut -d ' ' -f 1 "$fixture/cargo-calls" | sort -u) == tools ]]
+grep -Fq 'Disk space after workspace:' "$fixture/checks.log"
+failed_target=$(cat "$fixture/previous-target")
+rm "$failed_target/debug/pin-fixture"
+rmdir "$failed_target/debug" "$failed_target"
+echo 'PASS: Linux platform check preserves a failing Cargo exit and reports disk space'
+mkdir "$fixture/workspace/tools/target"
+touch "$fixture/workspace/tools/target/keep"
+: > "$fixture/cargo-calls"
+if RUNNER_OS=Linux run_cargo_checks $'tools\npackages/cli' > "$fixture/checks.log" 2>&1; then
+  echo 'FAIL: platform check accepted a pre-existing target for cleanup' >&2
+  exit 1
+fi
+grep -Fq 'requires a fresh target directory' "$fixture/checks.log"
+[[ -f "$fixture/workspace/tools/target/keep" && ! -s "$fixture/cargo-calls" ]]
+rm "$fixture/workspace/tools/target/keep"
+rmdir "$fixture/workspace/tools/target"
+echo 'PASS: Linux platform check protects pre-existing target contents'
+ln -s "$fixture/action" "$fixture/workspace/outside"
+if RUNNER_OS=Linux run_cargo_checks $'outside\npackages/cli' > "$fixture/checks.log" 2>&1; then
+  echo 'FAIL: platform check accepted a workspace outside the checkout' >&2
+  exit 1
+fi
+grep -Fq 'Workspace is outside the checkout' "$fixture/checks.log"
+[[ ! -e "$fixture/action/target" && ! -s "$fixture/cargo-calls" ]]
+rm "$fixture/workspace/outside"
+echo 'PASS: Linux cleanup is limited to workspaces inside the checkout'
+: > "$fixture/cargo-calls"
+CARGO_TARGET_DIR=caller-target CARGO_BUILD_BUILD_DIR=caller-build RUNNER_OS=Linux run_cargo_checks 'tools'
+CARGO_TARGET_DIR=caller-target CARGO_BUILD_BUILD_DIR=caller-build RUNNER_OS=macOS run_cargo_checks $'tools\npackages/cli'
+CARGO_TARGET_DIR=caller-target CARGO_BUILD_BUILD_DIR=caller-build RUNNER_OS=Windows run_cargo_checks $'tools\npackages/cli'
+echo 'PASS: other platform checks retain the caller target and skip undeclared ignored tests'
+
+# Exercise the workflow's real workspace launcher with a dependency-free crate.
+cpu_cargo=$(rustup which cargo)
+cpu_rustc=$(rustup which rustc)
+cpu_target=$(mktemp -d "$root/target-cpu-test.XXXXXXXX")
+cpu_fixture="$fixture/workspace/tools"
+mkdir "$fixture/cargo-home"
+cat > "$cpu_fixture/Cargo.toml" <<'MANIFEST'
+[package]
+name = "platform-cpu-fixture"
+version = "0.1.0"
+edition = "2021"
+[lib]
+path = "lib.rs"
+MANIFEST
+printf 'pub fn fixture() {}\n' > "$cpu_fixture/lib.rs"
+cat > "$fixture/cargo-home/config.toml" <<'CONFIG'
+[build]
+rustflags = ["-C", "target-cpu=generic"]
+CONFIG
+cpu_cleanup() {
+  CARGO_TARGET_DIR="$cpu_target" "$cpu_cargo" clean --manifest-path "$cpu_fixture/Cargo.toml" >/dev/null 2>&1
+  rmdir "$cpu_target" 2>/dev/null || true
+  rm -f "$cpu_fixture/Cargo.toml" "$cpu_fixture/Cargo.lock" "$cpu_fixture/lib.rs"
+  rm -f "$fixture/cargo-home/config.toml" "$fixture/cargo-home/.global-cache" \
+    "$fixture/cargo-home/.package-cache" "$fixture/cargo-home/.package-cache-mutate" \
+    "$fixture/cpu.out" "$fixture/cpu.err"
+  rmdir "$fixture/cargo-home"
+  cleanup
+}
+trap cpu_cleanup EXIT
+cpu_check() {
+  local mode=$1 expected=$2
+  shift 2
+  (
+    cd "$fixture/workspace"
+    env -u CARGO_ENCODED_RUSTFLAGS -u RUSTFLAGS "$@" \
+      CARGO_WORKSPACES=tools PLATFORM_CHECK_CPU="$mode" \
+      CARGO_HOME="$fixture/cargo-home" CARGO_TARGET_DIR="$cpu_target" RUSTC="$cpu_rustc" \
+      "$fixture/each-workspace" bash -c '
+        if [[ ${PLATFORM_CHECK_CPU:-} == generic ]]; then
+          { [ "${CARGO_ENCODED_RUSTFLAGS+set}" = set ] && [ -z "$CARGO_ENCODED_RUSTFLAGS" ] && [ "${RUSTFLAGS+set}" != set ]; } || exit 7
+        fi
+        "$1" check --offline -vv && printf "fixture stdout\n"
+      ' _ "$cpu_cargo"
+  ) > "$fixture/cpu.out" 2> "$fixture/cpu.err" || return 1
+  [[ $(cat "$fixture/cpu.out") == 'fixture stdout' ]] || return 1
+  grep -q 'Running .*rustc' "$fixture/cpu.err" || return 1
+  if [[ -n $expected ]]; then
+    grep -E "Running .*rustc.*$expected" "$fixture/cpu.err" >/dev/null || return 1
+    ! grep -Fxq 'cpu=generic' "$fixture/cpu.err"
+  else
+    if grep -Eq 'Running .*rustc.*target-cpu=' "$fixture/cpu.err"; then return 1; fi
+    [[ $(grep -Fxc 'cpu=generic' "$fixture/cpu.err") == 1 ]]
+  fi
+}
+cpu_check '' 'target-cpu=native' CARGO_ENCODED_RUSTFLAGS=-Ctarget-cpu=native RUSTFLAGS=-Ctarget-cpu=generic
+cpu_check '' 'target-cpu=generic' RUSTFLAGS=-Ctarget-cpu=generic
+cpu_check '' 'target-cpu=generic'
+printf '%s\n' '{"platformCheck":{"cpu":"generic"}}' > "$fixture/manifest.json"
+: > "$fixture/plan-output"
+MANIFEST="$fixture/manifest.json" GITHUB_OUTPUT="$fixture/plan-output" bash "$fixture/plan.sh"
+check=$(sed -n 's/^check=//p' "$fixture/plan-output")
+: > "$fixture/step-env"
+CHECK="$check" RUNNER_TEMP="$fixture" GITHUB_OUTPUT="$fixture/step-output" GITHUB_ENV="$fixture/step-env" bash -e "$fixture/workspaces.sh"
+cpu_mode=$(sed -n 's/^PLATFORM_CHECK_CPU=//p' "$fixture/step-env")
+[[ "$cpu_mode" == generic ]]
+if ! cpu_check "$cpu_mode" '' CARGO_ENCODED_RUSTFLAGS=-Ctarget-cpu=native RUSTFLAGS=-Ctarget-cpu=generic; then
+  echo 'FAIL: generic CPU launcher did not clear Cargo flags' >&2
+  exit 1
+fi
+echo 'PASS: generic CPU removes inherited rustflags and preserves stdout'
 
 # Bun version step: same resolver as generated CI. Prefer mise, fall back only when the file is absent.
 awk '

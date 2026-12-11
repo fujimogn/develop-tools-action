@@ -1,6 +1,21 @@
 {
   "cases": [
     {
+      "name": "valid-generic-cpu",
+      "manifest": {"platformCheck": {"cpu": "generic"}},
+      "expect": {"platforms": []}
+    },
+    {
+      "name": "invalid-native-cpu",
+      "manifest": {"platformCheck": {"cpu": "native"}},
+      "expect": {"error": true}
+    },
+    {
+      "name": "invalid-null-cpu",
+      "manifest": {"platformCheck": {"cpu": null}},
+      "expect": {"error": true}
+    },
+    {
       "name": "linux",
       "manifest": {
         "platforms": [
