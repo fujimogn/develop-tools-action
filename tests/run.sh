@@ -12,6 +12,8 @@ cleanup() {
   rm -f "$fixture/bin/cargo" "$fixture/checks.sh" "$fixture/platform-cargo-checks" \
     "$fixture/checks.log" "$fixture/cargo-calls" "$fixture/previous-target" "$fixture/pin-runs"
   rmdir "$fixture/bin" 2>/dev/null || true
+  rm -f "$fixture/external-build/keep"
+  rmdir "$fixture/external-build" 2>/dev/null || true
   rm -f "$fixture/visited" "$fixture/bun.sh" "$fixture/bun-output" "$fixture/bun.log"
   rm -f "$fixture/workspace/.config/develop-tools.json" "$fixture/workspace/.develop-tools.json"
   rmdir "$fixture/workspace/.config" 2>/dev/null || true
@@ -234,27 +236,36 @@ if [[ ${CARGO_TARGET_DIR:-} == caller-target ]]; then
   [[ $* != *--run-ignored* ]]
   exit 0
 fi
-[[ $CARGO_BUILD_BUILD_DIR == "$CARGO_TARGET_DIR" ]]
+if [[ -n ${CARGO_TARGET_DIR+x} || -n ${CARGO_BUILD_BUILD_DIR+x} ]]; then
+  echo 'FAIL: nested Cargo commands inherit the workspace target or build directory' >&2
+  exit 44
+fi
+target_dir="$(pwd -P)/target"
 case "$1" in
+  metadata)
+    jq -nc --arg target "$target_dir" --arg build "${MOCK_BUILD_DIR:-$target_dir}" \
+      '{target_directory: $target, build_directory: $build}'
+    ;;
   clippy)
     if [[ -f "$TEST_FIXTURE/previous-target" ]]; then
       [[ ! -e $(cat "$TEST_FIXTURE/previous-target") ]] || exit 24
     fi
-    printf '%s\n' "$CARGO_TARGET_DIR" > "$TEST_FIXTURE/previous-target"
-    mkdir -p "$CARGO_TARGET_DIR/debug"
-    cat > "$CARGO_TARGET_DIR/debug/pin-fixture" <<'PIN'
+    [[ ! -e "$target_dir" && ! -L "$target_dir" ]]
+    printf '%s\n' "$target_dir" > "$TEST_FIXTURE/previous-target"
+    mkdir -p "$target_dir/debug"
+    cat > "$target_dir/debug/pin-fixture" <<'PIN'
 #!/usr/bin/env bash
 printf '%s\n' "${PWD##*/}" >> "$TEST_FIXTURE/pin-runs"
 PIN
-    chmod +x "$CARGO_TARGET_DIR/debug/pin-fixture"
+    chmod +x "$target_dir/debug/pin-fixture"
     ;;
   clean)
-    [[ $2 == --target-dir && $3 == "$CARGO_TARGET_DIR" ]]
-    rm "$CARGO_TARGET_DIR/debug/pin-fixture"
-    rmdir "$CARGO_TARGET_DIR/debug" "$CARGO_TARGET_DIR"
+    [[ $2 == --target-dir && $3 == "$target_dir" ]]
+    rm "$target_dir/debug/pin-fixture"
+    rmdir "$target_dir/debug" "$target_dir"
     ;;
   *)
-    [[ -x "$CARGO_TARGET_DIR/debug/pin-fixture" ]]
+    [[ -x "$target_dir/debug/pin-fixture" ]]
     if [[ ${FAIL_CHECK:-} == "$1" ]]; then exit 42; fi
     if [[ $1 == nextest && $* != *--run-ignored* ]]; then
       # The migration pins resolve their binary from the workspace's default target.
@@ -291,7 +302,8 @@ fi
 expected_cargo_calls() {
   local workspace
   for workspace in "$@"; do
-    printf '%s %s\n' "$workspace" 'clippy --workspace --all-targets --locked -- -D warnings' \
+    printf '%s %s\n' "$workspace" 'metadata --no-deps --format-version 1 --locked' \
+      "$workspace" 'clippy --workspace --all-targets --locked -- -D warnings' \
       "$workspace" 'build --release --workspace --bins --locked' \
       "$workspace" 'nextest run --workspace --locked --no-fail-fast' \
       "$workspace" 'nextest run --workspace --locked --no-fail-fast --run-ignored only --no-tests=pass -E kind(lib) | kind(bin)' \
@@ -330,6 +342,17 @@ grep -Fq 'requires a fresh target directory' "$fixture/checks.log"
 rm "$fixture/workspace/tools/target/keep"
 rmdir "$fixture/workspace/tools/target"
 echo 'PASS: Linux platform check protects pre-existing target contents'
+mkdir "$fixture/external-build"
+touch "$fixture/external-build/keep"
+if RUNNER_OS=Linux MOCK_BUILD_DIR="$fixture/external-build" run_cargo_checks $'tools\npackages/cli' > "$fixture/checks.log" 2>&1; then
+  echo 'FAIL: platform check accepted an unrelated Cargo build directory' >&2
+  exit 1
+fi
+grep -Fq 'requires Cargo to use the workspace target directory' "$fixture/checks.log"
+[[ -f "$fixture/external-build/keep" && $(cat "$fixture/cargo-calls") == 'tools metadata --no-deps --format-version 1 --locked' ]]
+[[ ! -e "$fixture/workspace/tools/target" ]]
+: > "$fixture/cargo-calls"
+echo 'PASS: Linux platform check refuses to clean a custom build directory'
 ln -s "$fixture/action" "$fixture/workspace/outside"
 if RUNNER_OS=Linux run_cargo_checks $'outside\npackages/cli' > "$fixture/checks.log" 2>&1; then
   echo 'FAIL: platform check accepted a workspace outside the checkout' >&2

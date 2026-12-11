@@ -306,13 +306,22 @@ jobs:
               "$checkout_root"|"$checkout_root"/*) ;;
               *) echo "Workspace is outside the checkout: $workspace_root" >&2; exit 1 ;;
             esac
-            # Some callers' tests need binaries in the normal workspace target directory.
-            CARGO_TARGET_DIR="$workspace_root/target"
-            if ! mkdir -- "$CARGO_TARGET_DIR"; then
-              echo "Platform check requires a fresh target directory: $CARGO_TARGET_DIR" >&2
+            # Use Cargo's local defaults. Tests can run Cargo in other workspaces;
+            # inherited build paths can cause their clean commands to delete our binaries.
+            unset CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
+            target_dir="$workspace_root/target"
+            # Let Cargo create the directory and its CACHEDIR.TAG for cargo clean.
+            if [[ -e "$target_dir" || -L "$target_dir" ]]; then
+              echo "Platform check requires a fresh target directory: $target_dir" >&2
               exit 1
             fi
-            export CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
+            cargo_paths=$(cargo metadata --no-deps --format-version 1 --locked)
+            if ! jq -e --arg target "$target_dir" \
+              '.target_directory == $target and (.build_directory // .target_directory) == $target' \
+              <<< "$cargo_paths" >/dev/null; then
+              echo "Platform check requires Cargo to use the workspace target directory: $target_dir" >&2
+              exit 1
+            fi
             echo "Disk space before build:"
             df -h "$workspace_root"
             trap 'echo "Disk space after workspace:"; df -h "$workspace_root" || true' EXIT
@@ -332,7 +341,7 @@ jobs:
           if [[ $RECLAIM_TARGETS == true ]]; then
             echo "Disk space before cleanup:"
             df -h "$workspace_root"
-            cargo clean --target-dir "$CARGO_TARGET_DIR"
+            cargo clean --target-dir "$target_dir"
           fi
           CHECKS
           "$EACH_WORKSPACE" bash "$checks"
