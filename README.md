@@ -54,10 +54,13 @@ Declare the OS list and the check in `.config/develop-tools.json`:
 - `platformCheck.cargoWorkspace`: the workspace path relative to the repository root, `/`-separated, without `.` or `..` segments, a leading or trailing `/`, `\` or `:` (no drive letters), or a non-empty list of such paths without duplicates. Cargo checks run in each workspace. On Linux, when multiple workspaces are declared, the workflow creates each workspace's `target` directory for its checks and removes it after they pass. An existing `target` directory stops the job before building. The step logs available disk space before the build and around cleanup. Defaults to `.`.
 - `platformCheck.bun`: install Bun before the tests. The version comes from `.config/mise.toml` `[tools].bun` (a fixed `x.y.z` string) when that file exists, and from `.tool-versions` only when it does not. When both declare `bun`, the versions must match. A mise file that exists but cannot be read, or whose `bun` value is not a fixed `x.y.z`, stops the job. Defaults to `false`.
 - `platformCheck.cpu`: optional `"generic"`. Cargo launches in the workspace checks unset `RUSTFLAGS`, set `CARGO_ENCODED_RUSTFLAGS` to an empty string, and print `cpu=generic` on stderr. Leave the field out to keep the existing Cargo environment.
+- `platformCheck.command`: a non-empty argv array, such as `["cargo", "xtask", "check"]`. It runs at the repository root after setup and replaces the built-in Cargo checks. Use a compatible CLI and Action before declaring it. It cannot be combined with `cargoWorkspace` or `runIgnored`.
 - `platformCheck.setup`: a command run with bash from the repository root before the tests.
 - `platformCheck.runIgnored`: a nextest filterset. After the regular tests, the ignored tests it matches run as well (`--run-ignored only`); a workspace with no match passes. Without it no ignored test runs.
 
-Each OS runs as a job named `platform (<os>)` (seen as `<caller job> / platform (<os>)` in the caller's run) with clippy, a release build, nextest, the declared ignored tests and doc tests. Jobs do not stop each other on failure.
+When `release.macosPreflight` is `"mini-only"`, the hosted workflow skips macOS and keeps the other declared OS jobs. A declaration of `"mini"` or `"mini-only"` requires macOS in `platforms`.
+
+Each OS runs as a job named `platform (<os>)` (seen as `<caller job> / platform (<os>)` in the caller's run) with the configured repo command or the default Cargo checks (clippy, release build, nextest, declared ignored tests and doc tests). Jobs do not stop each other on failure.
 
 ## Development
 

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-12
+
+### Added
+
+- Skip GitHub-hosted macOS jobs when `release.macosPreflight` is set to `"mini-only"`. macOS must still be listed in `platforms`; the workflow keeps the other declared platforms.
+- Run the argument array in `platformCheck.command` from the repository root instead of the built-in Cargo checks. Setup still runs first. Use a compatible CLI and omit `cargoWorkspace` and `runIgnored` when declaring this option.
+
 ## [0.3.10] - 2026-12-12
 
 ### Fixed

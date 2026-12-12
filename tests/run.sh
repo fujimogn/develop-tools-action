@@ -6,6 +6,7 @@ cleanup() {
   rm -f "$fixture/action/resolve" "$fixture/install.sh" "$fixture/github-path" "$fixture/failure.log"
   rm -f "$fixture/plan.sh" "$fixture/manifest.json" "$fixture/plan-output" "$fixture/plan.log"
   rm -f "$fixture/platform-cases" "$fixture/bun-cases"
+  rm -f "$fixture/repo-check.sh" "$fixture/platform-check-argv" "$fixture/repo-check-argv"
   rm -f "$fixture/workspaces.sh" "$fixture/step-output" "$fixture/step-env" "$fixture/each-workspace"
   rm -f "$fixture/old-python/python3"
   rmdir "$fixture/old-python" 2>/dev/null || true
@@ -156,6 +157,7 @@ rm -f "$fixture/workspace/.config/develop-tools.json" "$fixture/workspace/.devel
 rmdir "$fixture/workspace/.config" 2>/dev/null || true
 # shellcheck disable=SC2016 # the workflow expression is matched literally
 grep -Fqx '    name: platform (${{ matrix.os }})' "$workflow"
+grep -Fqx "    if: needs.plan.outputs.include != '[]'" "$workflow"
 grep -Fqx '      fail-fast: false' "$workflow"
 grep -Fqx '        shell: bash' "$workflow"
 grep -Eq '^  group: platform-check-' "$workflow"
@@ -183,7 +185,7 @@ awk '
 mkdir -p "$fixture/workspace/tools" "$fixture/workspace/packages/cli"
 : > "$fixture/step-output"
 : > "$fixture/step-env"
-(cd "$fixture/workspace" && CHECK='{"cargoWorkspaces":["tools","packages/cli"]}' RUNNER_TEMP="$fixture" \
+(cd "$fixture/workspace" && RUNNER_OS=Linux CHECK='{"cargoWorkspaces":["tools","packages/cli"]}' RUNNER_TEMP="$fixture" \
   GITHUB_OUTPUT="$fixture/step-output" GITHUB_ENV="$fixture/step-env" bash -e "$fixture/workspaces.sh")
 # Read a multiline value the way the runner does: from "<name><<<delimiter>" to the delimiter line.
 multiline() {
@@ -280,21 +282,22 @@ esac
 MOCK
 chmod +x "$fixture/bin/cargo"
 run_cargo_checks() (
+  local runner_os=$1 workspaces=$2 run_ignored=${3:-}
   cd "$fixture/workspace"
   : > "$fixture/step-env"
   : > "$fixture/step-output"
-  CHECK=$(jq -nc --arg workspaces "$1" '{cargoWorkspaces: ($workspaces | split("\n"))}')
-  RUNNER_TEMP="$fixture" CHECK="$CHECK" GITHUB_OUTPUT="$fixture/step-output" \
+  CHECK=$(jq -nc --arg workspaces "$workspaces" '{cargoWorkspaces: ($workspaces | split("\n"))}')
+  RUNNER_OS="$runner_os" RUNNER_TEMP="$fixture" CHECK="$CHECK" GITHUB_OUTPUT="$fixture/step-output" \
     GITHUB_ENV="$fixture/step-env" bash -e "$fixture/workspaces.sh"
   CARGO_WORKSPACES=$(multiline CARGO_WORKSPACES "$fixture/step-env")
   EACH_WORKSPACE=$(sed -n 's/^EACH_WORKSPACE=//p' "$fixture/step-env")
   RECLAIM_TARGETS=$(sed -n 's/^reclaim-targets=//p' "$fixture/step-output")
   RUNNER_TEMP="$fixture" GITHUB_WORKSPACE="$fixture/workspace" \
     CARGO_WORKSPACES="$CARGO_WORKSPACES" EACH_WORKSPACE="$EACH_WORKSPACE" \
-    RECLAIM_TARGETS="$RECLAIM_TARGETS" TEST_FIXTURE="$fixture" \
+    RECLAIM_TARGETS="$RECLAIM_TARGETS" RUN_IGNORED="$run_ignored" TEST_FIXTURE="$fixture" \
     PATH="$fixture/bin:$PATH" bash -e "$fixture/checks.sh"
 )
-if [[ ! -s "$fixture/checks.sh" ]] || ! RUNNER_OS=Linux RUN_IGNORED='kind(lib) | kind(bin)' run_cargo_checks $'tools\npackages/cli' > "$fixture/checks.log" 2>&1; then
+if [[ ! -s "$fixture/checks.sh" ]] || ! run_cargo_checks Linux $'tools\npackages/cli' 'kind(lib) | kind(bin)' > "$fixture/checks.log" 2>&1; then
   if [[ -f "$fixture/checks.log" ]]; then cat "$fixture/checks.log" >&2; fi
   echo 'FAIL: Linux platform check did not reclaim build output between workspaces' >&2
   exit 1
@@ -321,7 +324,7 @@ echo 'PASS: both workspaces run their pin binary from the default target'
 echo 'PASS: Linux platform check reclaims build output between workspaces'
 : > "$fixture/cargo-calls"
 failed_status=0
-RUNNER_OS=Linux FAIL_CHECK=nextest run_cargo_checks $'tools\npackages/cli' > "$fixture/checks.log" 2>&1 ||
+FAIL_CHECK=nextest run_cargo_checks Linux $'tools\npackages/cli' > "$fixture/checks.log" 2>&1 ||
   failed_status=$?
 [[ $failed_status == 42 ]]
 [[ $(cut -d ' ' -f 1 "$fixture/cargo-calls" | sort -u) == tools ]]
@@ -333,7 +336,7 @@ echo 'PASS: Linux platform check preserves a failing Cargo exit and reports disk
 mkdir "$fixture/workspace/tools/target"
 touch "$fixture/workspace/tools/target/keep"
 : > "$fixture/cargo-calls"
-if RUNNER_OS=Linux run_cargo_checks $'tools\npackages/cli' > "$fixture/checks.log" 2>&1; then
+if run_cargo_checks Linux $'tools\npackages/cli' > "$fixture/checks.log" 2>&1; then
   echo 'FAIL: platform check accepted a pre-existing target for cleanup' >&2
   exit 1
 fi
@@ -344,7 +347,7 @@ rmdir "$fixture/workspace/tools/target"
 echo 'PASS: Linux platform check protects pre-existing target contents'
 mkdir "$fixture/external-build"
 touch "$fixture/external-build/keep"
-if RUNNER_OS=Linux MOCK_BUILD_DIR="$fixture/external-build" run_cargo_checks $'tools\npackages/cli' > "$fixture/checks.log" 2>&1; then
+if MOCK_BUILD_DIR="$fixture/external-build" run_cargo_checks Linux $'tools\npackages/cli' > "$fixture/checks.log" 2>&1; then
   echo 'FAIL: platform check accepted an unrelated Cargo build directory' >&2
   exit 1
 fi
@@ -354,7 +357,7 @@ grep -Fq 'requires Cargo to use the workspace target directory' "$fixture/checks
 : > "$fixture/cargo-calls"
 echo 'PASS: Linux platform check refuses to clean a custom build directory'
 ln -s "$fixture/action" "$fixture/workspace/outside"
-if RUNNER_OS=Linux run_cargo_checks $'outside\npackages/cli' > "$fixture/checks.log" 2>&1; then
+if run_cargo_checks Linux $'outside\npackages/cli' > "$fixture/checks.log" 2>&1; then
   echo 'FAIL: platform check accepted a workspace outside the checkout' >&2
   exit 1
 fi
@@ -363,9 +366,11 @@ grep -Fq 'Workspace is outside the checkout' "$fixture/checks.log"
 rm "$fixture/workspace/outside"
 echo 'PASS: Linux cleanup is limited to workspaces inside the checkout'
 : > "$fixture/cargo-calls"
-CARGO_TARGET_DIR=caller-target CARGO_BUILD_BUILD_DIR=caller-build RUNNER_OS=Linux run_cargo_checks 'tools'
-CARGO_TARGET_DIR=caller-target CARGO_BUILD_BUILD_DIR=caller-build RUNNER_OS=macOS run_cargo_checks $'tools\npackages/cli'
-CARGO_TARGET_DIR=caller-target CARGO_BUILD_BUILD_DIR=caller-build RUNNER_OS=Windows run_cargo_checks $'tools\npackages/cli'
+# The parent platform check can export its own filter while this case has none.
+RUN_IGNORED='kind(lib) | kind(bin)' CARGO_TARGET_DIR=caller-target CARGO_BUILD_BUILD_DIR=caller-build \
+  run_cargo_checks Linux 'tools'
+CARGO_TARGET_DIR=caller-target CARGO_BUILD_BUILD_DIR=caller-build run_cargo_checks macOS $'tools\npackages/cli'
+CARGO_TARGET_DIR=caller-target CARGO_BUILD_BUILD_DIR=caller-build run_cargo_checks Windows $'tools\npackages/cli'
 echo 'PASS: other platform checks retain the caller target and skip undeclared ignored tests'
 
 # Exercise the workflow's real workspace launcher with a dependency-free crate.
@@ -520,3 +525,19 @@ done
 rm -f "$bun_workspace/.config/mise.toml" "$bun_workspace/.tool-versions"
 rmdir "$bun_workspace/.config" "$bun_workspace"
 echo 'PASS: bun version resolver with system Python and without tomllib'
+
+# Run the actual custom step and verify that shell metacharacters are literal argv.
+awk '
+  /^      - name: Repository check$/ { step = 1; next }
+  step && /^        run: \|$/ { reading = 1; next }
+  reading && (/^          / || /^$/) { sub(/^          /, ""); print; next }
+  reading { exit }
+' "$workflow" > "$fixture/repo-check.sh"
+[[ -s "$fixture/repo-check.sh" ]]
+check=$(jq -cn --arg literal '$(exit 89)' --arg multiline $'first\nsecond' \
+  '{command:["/bin/bash","-c","printf \"%s\\0\" \"$@\" > \"$CAPTURE_ARGV\"","test",$literal,"",$multiline]}')
+(cd "$fixture/workspace" && CHECK="$check" RUNNER_TEMP="$fixture" \
+  CARGO_WORKSPACES=. EACH_WORKSPACE="$fixture/each-workspace" \
+  CAPTURE_ARGV="$fixture/repo-check-argv" bash -e "$fixture/repo-check.sh")
+cmp "$fixture/repo-check-argv" <(printf '%s\0' '$(exit 89)' '' $'first\nsecond')
+echo 'PASS: repository check preserves literal argv and ignores no arguments'

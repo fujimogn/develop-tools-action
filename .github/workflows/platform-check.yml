@@ -1,7 +1,8 @@
 name: platform check
 
 # Build and test the Cargo workspace on every OS the calling repository declares in
-# `.config/develop-tools.json` (`platforms`). A root `.develop-tools.json` is the old place and
+# `.config/develop-tools.json` (`platforms`), except macOS when the caller delegates it to mini-only.
+# A root `.develop-tools.json` is the old place and
 # fails the plan, which tells the caller to move it. Callers run it before a release; the OS list
 # comes only from the declaration, so no OS is treated as the primary one.
 on:
@@ -97,12 +98,32 @@ jobs:
                  | if $preflight == null
                    then error("platforms requires release.preflightWorkflow") else . end
                else [] end) as $platforms
+            | (if $release == null then null
+               else opt_string($release; "macosPreflight"; "release.macosPreflight") end) as $macos_preflight
+            | (if $macos_preflight == null or $macos_preflight == "github" then $platforms
+               elif ($macos_preflight == "mini" or $macos_preflight == "mini-only")
+                   and ($platforms | index("macos") != null) then
+                 if $macos_preflight == "mini-only" then $platforms | map(select(. != "macos"))
+                 else $platforms end
+               else error("invalid release.macosPreflight: mini and mini-only require macos in platforms")
+               end) as $hosted
             | (if $manifest | has("platformCheck") then
                  if ($manifest.platformCheck | type) == "object" then $manifest.platformCheck
                  else error("invalid platformCheck") end
                else {} end) as $check
+            | (if $check | has("command") then
+                 if $check | has("cargoWorkspace") or has("runIgnored") then
+                   error("platformCheck.command conflicts with cargoWorkspace or runIgnored")
+                 elif ($check.command | type) != "array" then error("invalid platformCheck.command")
+                 elif ($check.command | length) == 0
+                      or any($check.command[]; if type == "string" then index("\u0000") != null else true end)
+                 then error("invalid platformCheck.command")
+                 elif $check.command[0] | length == 0 or startswith("-") or contains("=") then
+                   error("invalid platformCheck.command executable")
+                 else {command: $check.command} end
+               else {} end) as $command
             | {
-                platforms: $platforms,
+                platforms: $hosted,
                 check: {
                   # One path or a non-empty list of distinct paths; the plan always emits a list.
                   cargoWorkspaces: (if $check | has("cargoWorkspace") then
@@ -121,7 +142,7 @@ jobs:
                   setup: opt_string($check; "setup"; "platformCheck.setup")
                 } + (if ($check | has("cpu")) | not then {}
                      elif $check.cpu == "generic" then {cpu: "generic"}
-                     else error("invalid platformCheck.cpu") end)
+                     else error("invalid platformCheck.cpu") end) + $command
               }
           ' "$manifest")
           {
@@ -199,7 +220,7 @@ jobs:
           prefix-key: ${{ steps.workspaces.outputs.reclaim-targets == 'true' && 'v0-rust-platform-registry' || 'v0-rust' }}
           cache-targets: ${{ steps.workspaces.outputs.reclaim-targets != 'true' }}
           cache-on-failure: true
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-nextest
       # setup-bun cannot read mise. Resolve a pinned x.y.z the same way as the generated CI,
@@ -290,7 +311,23 @@ jobs:
         env:
           SETUP: ${{ fromJSON(needs.plan.outputs.check).setup }}
         run: bash -c "$SETUP"
+      - name: Repository check
+        if: fromJSON(needs.plan.outputs.check).command != null
+        env:
+          CHECK: ${{ needs.plan.outputs.check }}
+        run: |
+          # Binary output preserves embedded newlines in arguments on Windows as well.
+          argv_file="$RUNNER_TEMP/platform-check-argv"
+          jq -bj '.command[] | ., "\u0000"' <<< "$CHECK" > "$argv_file"
+          argv=()
+          while IFS= read -r -d '' arg; do argv+=("$arg"); done < "$argv_file"
+          if (( ${#argv[@]} == 0 )); then
+            echo "Repository check executable is missing" >&2
+            exit 2
+          fi
+          "$EACH_WORKSPACE" exec -- "${argv[@]}"
       - name: Cargo checks
+        if: fromJSON(needs.plan.outputs.check).command == null
         env:
           RECLAIM_TARGETS: ${{ steps.workspaces.outputs.reclaim-targets }}
           RUN_IGNORED: ${{ fromJSON(needs.plan.outputs.check).runIgnored }}

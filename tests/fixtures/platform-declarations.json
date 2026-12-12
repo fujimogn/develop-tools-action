@@ -1,6 +1,123 @@
 {
   "cases": [
     {
+      "name": "platform-command-preserves-argv",
+      "manifest": {
+        "platforms": ["linux", "macos"],
+        "release": {"preflightWorkflow": "ci.yml", "macosPreflight": "mini-only"},
+        "platformCheck": {
+          "command": ["cargo", "xtask", "check", "with space", "", "$(literal)"],
+          "setup": "./install",
+          "bun": true
+        }
+      },
+      "expect": {
+        "platforms": ["linux"],
+        "declaredPlatforms": ["linux", "macos"],
+        "check": {
+          "cargoWorkspaces": ["."],
+          "runIgnored": null,
+          "bun": true,
+          "setup": "./install",
+          "command": ["cargo", "xtask", "check", "with space", "", "$(literal)"]
+        }
+      }
+    },
+    {
+      "name": "platform-command-rejects-env-assignment",
+      "manifest": {"platformCheck": {"command": ["CI=1"]}},
+      "expect": {"error": true}
+    },
+    {
+      "name": "platform-command-rejects-shell-string",
+      "manifest": {"platformCheck": {"command": "cargo xtask check"}},
+      "expect": {"error": true}
+    },
+    {
+      "name": "platform-command-rejects-empty-array",
+      "manifest": {"platformCheck": {"command": []}},
+      "expect": {"error": true}
+    },
+    {
+      "name": "platform-command-rejects-empty-program",
+      "manifest": {"platformCheck": {"command": ["", "sh"]}},
+      "expect": {"error": true}
+    },
+    {
+      "name": "platform-command-rejects-option-shaped-program",
+      "manifest": {"platformCheck": {"command": ["-c", "true"]}},
+      "expect": {"error": true}
+    },
+    {
+      "name": "platform-command-rejects-non-string-argument",
+      "manifest": {"platformCheck": {"command": ["cargo", 1]}},
+      "expect": {"error": true}
+    },
+    {
+      "name": "platform-command-rejects-nul",
+      "manifest": {"platformCheck": {"command": ["cargo", "xtask\u0000check"]}},
+      "expect": {"error": true}
+    },
+    {
+      "name": "platform-command-rejects-cargo-workspace",
+      "manifest": {"platformCheck": {"command": ["cargo", "xtask", "check"], "cargoWorkspace": "."}},
+      "expect": {"error": true}
+    },
+    {
+      "name": "platform-command-rejects-run-ignored",
+      "manifest": {"platformCheck": {"command": ["cargo", "xtask", "check"], "runIgnored": "all()"}},
+      "expect": {"error": true}
+    },
+    {
+      "name": "mini-only-omits-macos",
+      "manifest": {
+        "platforms": ["linux", "macos", "windows"],
+        "release": {"preflightWorkflow": "ci.yml", "macosPreflight": "mini-only"}
+      },
+      "expect": {"platforms": ["linux", "windows"], "declaredPlatforms": ["linux", "macos", "windows"]}
+    },
+    {
+      "name": "mini-only-empty-matrix",
+      "manifest": {
+        "platforms": ["macos"],
+        "release": {"preflightWorkflow": "ci.yml", "macosPreflight": "mini-only"}
+      },
+      "expect": {"platforms": [], "declaredPlatforms": ["macos"]}
+    },
+    {
+      "name": "mini-keeps-hosted-macos",
+      "manifest": {
+        "platforms": ["macos"],
+        "release": {"preflightWorkflow": "ci.yml", "macosPreflight": "mini"}
+      },
+      "expect": {"platforms": ["macos"]}
+    },
+    {
+      "name": "mini-only-requires-declared-macos",
+      "manifest": {
+        "platforms": ["linux"],
+        "release": {"preflightWorkflow": "ci.yml", "macosPreflight": "mini-only"}
+      },
+      "expect": {"error": true}
+    },
+    {
+      "name": "unknown-macos-preflight-mode",
+      "manifest": {
+        "platforms": ["macos"],
+        "release": {"preflightWorkflow": "ci.yml", "macosPreflight": "unknown"}
+      },
+      "expect": {"error": true}
+    },
+    {
+      "name": "mini-only-rejects-invalid-check-with-empty-matrix",
+      "manifest": {
+        "platforms": ["macos"],
+        "release": {"preflightWorkflow": "ci.yml", "macosPreflight": "mini-only"},
+        "platformCheck": {"cargoWorkspace": []}
+      },
+      "expect": {"error": true}
+    },
+    {
       "name": "valid-generic-cpu",
       "manifest": {"platformCheck": {"cpu": "generic"}},
       "expect": {"platforms": []}
