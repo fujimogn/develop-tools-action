@@ -8,13 +8,13 @@ cleanup() {
   rm -f "$fixture/platform-cases" "$fixture/bun-cases"
   rm -f "$fixture/repo-check.sh" "$fixture/platform-check-argv" "$fixture/repo-check-argv"
   rm -f "$fixture/workspaces.sh" "$fixture/step-output" "$fixture/step-env" "$fixture/each-workspace"
-  rm -f "$fixture/old-python/python3"
-  rmdir "$fixture/old-python" 2>/dev/null || true
   rm -f "$fixture/bin/cargo" "$fixture/checks.sh" "$fixture/platform-cargo-checks" \
     "$fixture/checks.log" "$fixture/cargo-calls" "$fixture/previous-target" "$fixture/pin-runs"
   rmdir "$fixture/bin" 2>/dev/null || true
   rm -f "$fixture/external-build/keep"
   rmdir "$fixture/external-build" 2>/dev/null || true
+  rm -f "$fixture/bun-tools/awk"
+  if [[ -d "$fixture/bun-tools" ]]; then rmdir "$fixture/bun-tools"; fi
   rm -f "$fixture/visited" "$fixture/bun.sh" "$fixture/bun-output" "$fixture/bun.log"
   rm -f "$fixture/workspace/.config/develop-tools.json" "$fixture/workspace/.develop-tools.json"
   rmdir "$fixture/workspace/.config" 2>/dev/null || true
@@ -454,18 +454,20 @@ awk '
 ' "$workflow" > "$fixture/bun.sh"
 [[ -s "$fixture/bun.sh" ]]
 bash -n "$fixture/bun.sh"
-grep -Fqx '          open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8").write("version=%s\n" % next(iter(declared.values())))' "$workflow"
+if awk '/(^|[[:space:]])python3([[:space:]]|$)/ { found = 1 } END { exit !found }' "$fixture/bun.sh"; then
+  echo 'FAIL: platform-check Bun version resolution requires Python' >&2
+  exit 1
+fi
 grep -Fqx '          bun-version: ${{ steps.develop-bun-version.outputs.version }}' "$workflow"
 if grep -Fq 'bun-version-file:' "$workflow"; then
   echo 'FAIL: platform-check still pins bun-version-file' >&2
   exit 1
 fi
-# Prefer the system interpreter. A mise shim reads .config/mise.toml before Python starts.
 bun_workspace=$(mktemp -d "$fixture/bun.XXXXXXXX")
 expect_version() {
   local name=$1 expected=$2
   : > "$fixture/bun-output"
-  if ! (cd "$bun_workspace" && PATH="$bun_python_path" GITHUB_OUTPUT="$fixture/bun-output" bash "$fixture/bun.sh") > "$fixture/bun.log" 2>&1; then
+  if ! (cd "$bun_workspace" && PATH="$bun_test_path" GITHUB_OUTPUT="$fixture/bun-output" "$bun_shell" "$fixture/bun.sh") > "$fixture/bun.log" 2>&1; then
     cat "$fixture/bun.log" >&2
     echo "FAIL: $name" >&2
     exit 1
@@ -478,53 +480,43 @@ expect_version() {
 expect_fail() {
   local name=$1 needle=$2
   : > "$fixture/bun-output"
-  if (cd "$bun_workspace" && PATH="$bun_python_path" GITHUB_OUTPUT="$fixture/bun-output" bash "$fixture/bun.sh") > "$fixture/bun.log" 2>&1; then
+  if (cd "$bun_workspace" && PATH="$bun_test_path" GITHUB_OUTPUT="$fixture/bun-output" "$bun_shell" "$fixture/bun.sh") > "$fixture/bun.log" 2>&1; then
     echo "FAIL: $name succeeded" >&2
     exit 1
   fi
   [[ ! -s "$fixture/bun-output" ]] || { echo "FAIL: $name wrote a version" >&2; exit 1; }
   grep -Fq "$needle" "$fixture/bun.log" || { echo "FAIL: $name log $(cat "$fixture/bun.log")" >&2; exit 1; }
 }
-# Simulate Python before 3.11 even on hosts where tomllib is installed.
-mkdir -p "$fixture/old-python"
-export TEST_REAL_PYTHON=/usr/bin/python3
-cat > "$fixture/old-python/python3" <<'MOCK'
-#!/bin/sh
-exec "$TEST_REAL_PYTHON" -c 'import sys; sys.modules["tomllib"] = None; exec(compile(sys.stdin.read(), "<stdin>", "exec"))'
-MOCK
-chmod +x "$fixture/old-python/python3"
+mkdir -p "$fixture/bun-tools"
+ln -s "$(command -v awk)" "$fixture/bun-tools/awk"
+bun_test_path="$fixture/bun-tools"
+bun_shell="$(command -v bash)"
 mkdir -p "$bun_workspace/.config"
 jq -j '.bunCases[] | .name, "\u0000", (has("mise") | tostring), "\u0000",
   .mise, "\u0000", (has("legacy") | tostring), "\u0000", .legacy, "\u0000",
   (has("error") | tostring), "\u0000", .error, "\u0000", .version, "\u0000"' \
   "$cases" > "$fixture/bun-cases"
-for interpreter in system without-tomllib; do
-  bun_python_path="/usr/bin:/bin:${PATH}"
-  if [[ $interpreter == without-tomllib ]]; then
-    bun_python_path="$fixture/old-python:$bun_python_path"
+while IFS= read -r -d '' case_name && IFS= read -r -d '' has_mise &&
+  IFS= read -r -d '' mise && IFS= read -r -d '' has_legacy &&
+  IFS= read -r -d '' legacy && IFS= read -r -d '' has_error &&
+  IFS= read -r -d '' error && IFS= read -r -d '' version; do
+  name="$case_name"
+  rm -f "$bun_workspace/.config/mise.toml" "$bun_workspace/.tool-versions"
+  if [[ $has_mise == true ]]; then
+    printf '%s' "$mise" > "$bun_workspace/.config/mise.toml"
   fi
-  while IFS= read -r -d '' case_name && IFS= read -r -d '' has_mise &&
-    IFS= read -r -d '' mise && IFS= read -r -d '' has_legacy &&
-    IFS= read -r -d '' legacy && IFS= read -r -d '' has_error &&
-    IFS= read -r -d '' error && IFS= read -r -d '' version; do
-    name="$interpreter: $case_name"
-    rm -f "$bun_workspace/.config/mise.toml" "$bun_workspace/.tool-versions"
-    if [[ $has_mise == true ]]; then
-      printf '%s' "$mise" > "$bun_workspace/.config/mise.toml"
-    fi
-    if [[ $has_legacy == true ]]; then
-      printf '%s' "$legacy" > "$bun_workspace/.tool-versions"
-    fi
-    if [[ $has_error == true ]]; then
-      expect_fail "$name" "$error"
-    else
-      expect_version "$name" "$version"
-    fi
-  done < "$fixture/bun-cases"
-done
+  if [[ $has_legacy == true ]]; then
+    printf '%s' "$legacy" > "$bun_workspace/.tool-versions"
+  fi
+  if [[ $has_error == true ]]; then
+    expect_fail "$name" "$error"
+  else
+    expect_version "$name" "$version"
+  fi
+done < "$fixture/bun-cases"
 rm -f "$bun_workspace/.config/mise.toml" "$bun_workspace/.tool-versions"
 rmdir "$bun_workspace/.config" "$bun_workspace"
-echo 'PASS: bun version resolver with system Python and without tomllib'
+echo 'PASS: bun version resolver with Bash and awk only'
 
 # Run the actual custom step and verify that shell metacharacters are literal argv.
 awk '

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.12] - 2026-12-15
+
+### Fixed
+
+- Resolve the pinned Bun version on all platform-check runners without Python.
+
+- Pass GitHub authorization headers to curl through standard input so tokens stay out of command-line arguments.
+
 ## [0.3.11] - 2026-12-12
 
 ### Added
