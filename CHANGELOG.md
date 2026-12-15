@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.13] - 2026-12-15
+
+### Fixed
+
+- Install pinned Bun in CI so the resolver fixture tests can start their test server.
+
 ## [0.3.12] - 2026-12-15
 
 ### Fixed
